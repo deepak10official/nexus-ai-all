@@ -19,7 +19,9 @@ Local inference (diffusers/FluxPipeline) was considered and rejected: ~24GB
 of weights and a serious GPU, versus one HTTP call here.
 """
 
+import inspect
 import io
+import os
 import re
 import time
 import uuid
@@ -285,6 +287,85 @@ def _build_prompt(image_prompt: str, hashtag: str = "", post_text: str = "") -> 
 
     return " ".join(parts)
 
+# ── Free rendering path: a public ZeroGPU Space ─────────────────────────────
+# HF removed the free Inference Providers allowance, so the router returns
+# 402 on a free account whatever model you name. Spaces run on HF's own GPU
+# pool instead and cost nothing; passing HF_TOKEN gives this account its own
+# daily quota rather than the shared anonymous one.
+#
+# Set HF_PROVIDER=space in .env to use this. Any other value keeps the
+# original router path, so buying credits later is a one-word revert.
+_SPACE_ID = os.getenv("HF_IMAGE_SPACE", "black-forest-labs/FLUX.1-schnell")
+_SPACE_STEPS = int(os.getenv("HF_SPACE_STEPS", "4"))
+
+
+def _render_via_space(prompt: str) -> Image.Image:
+    """
+    Render through a Gradio Space. Contract, from view_api():
+
+        predict(prompt, seed, randomize_seed, width, height,
+                num_inference_steps, api_name="/infer") -> (result, seed)
+
+    `result` is an Image component. gradio_client usually hands back a local
+    filepath string, but declares a FileData dict, so both are handled.
+    """
+    try:
+        from gradio_client import Client
+    except ImportError as e:
+        raise ImageError(
+            "gradio_client is not installed. Run: pip install gradio_client"
+        ) from e
+
+    # The token kwarg was renamed: gradio_client 1.x took hf_token=, 2.x
+    # takes token=. Pick whichever the installed version actually accepts
+    # rather than pinning a version.
+    token_kwargs = {}
+    if settings.hf_token.strip():
+        params = inspect.signature(Client.__init__).parameters
+        if "token" in params:
+            token_kwargs["token"] = settings.hf_token
+        elif "hf_token" in params:
+            token_kwargs["hf_token"] = settings.hf_token
+
+    try:
+        client = Client(_SPACE_ID, **token_kwargs)
+    except Exception as e:  # noqa: BLE001
+        raise ImageError(
+            f"Could not reach Space '{_SPACE_ID}': {type(e).__name__}: {e}. "
+            "The Space may be sleeping or in a runtime-error state — check "
+            f"https://huggingface.co/spaces/{_SPACE_ID}"
+        ) from e
+
+    result = client.predict(
+        prompt=prompt,
+        seed=0,
+        randomize_seed=True,
+        width=WIDTH,
+        height=HEIGHT,
+        num_inference_steps=_SPACE_STEPS,
+        api_name="/infer",
+    )
+
+    payload = result[0] if isinstance(result, (tuple, list)) else result
+    if isinstance(payload, dict):
+        src = payload.get("path") or payload.get("url")
+    elif isinstance(payload, str):
+        src = payload
+    else:
+        src = None
+    if not src:
+        raise ImageError(
+            f"Space returned an unexpected payload: {type(payload).__name__}"
+        )
+
+    if str(src).startswith(("http://", "https://")):
+        import requests
+
+        resp = requests.get(src, timeout=120)
+        resp.raise_for_status()
+        return Image.open(io.BytesIO(resp.content))
+    return Image.open(src)
+
 
 def generate_image(image_prompt: str, hashtag: str, post_text: str = "") -> dict:
     """
@@ -304,17 +385,23 @@ def generate_image(image_prompt: str, hashtag: str, post_text: str = "") -> dict
             "Create a token at https://huggingface.co/settings/tokens"
         )
 
-    try:
-        from huggingface_hub import InferenceClient
-    except ImportError as e:
-        raise ImageError(
-            "huggingface_hub is not installed. Run: pip install -r requirements.txt"
-        ) from e
+    # "space" routes through the free ZeroGPU Space; anything else keeps the
+    # original paid Inference Providers router.
+    use_space = settings.hf_provider.strip().lower() == "space"
+    client = None
 
-    client = InferenceClient(
-        provider=settings.hf_provider,
-        api_key=settings.hf_token,
-    )
+    if not use_space:
+        try:
+            from huggingface_hub import InferenceClient
+        except ImportError as e:
+            raise ImageError(
+                "huggingface_hub is not installed. Run: pip install -r requirements.txt"
+            ) from e
+
+        client = InferenceClient(
+            provider=settings.hf_provider,
+            api_key=settings.hf_token,
+        )
 
     final_prompt = None
     started = time.perf_counter()
@@ -324,24 +411,29 @@ def generate_image(image_prompt: str, hashtag: str, post_text: str = "") -> dict
         # nothing at runtime.
         final_prompt = _build_prompt(image_prompt, hashtag, post_text)
         log.info("generating | %s via %s | %dx%d | %d prompt chars",
-                 settings.image_model, settings.hf_provider,
-                 WIDTH, HEIGHT, len(final_prompt))
+                 _SPACE_ID if use_space else settings.image_model,
+                 settings.hf_provider, WIDTH, HEIGHT, len(final_prompt))
         log.debug("final prompt: %s", final_prompt)
 
-        image = client.text_to_image(
-            final_prompt,
-            model=settings.image_model,
-            width=WIDTH,
-            height=HEIGHT,
-        )
+        if use_space:
+            image = _render_via_space(final_prompt)
+        else:
+            image = client.text_to_image(
+                final_prompt,
+                model=settings.image_model,
+                width=WIDTH,
+                height=HEIGHT,
+            )
     except Exception as e:  # noqa: BLE001 — the real reason goes to the UI
+        source = _SPACE_ID if use_space else settings.image_model
         log.error("generation failed | %s via %s | %s: %s",
-                  settings.image_model, settings.hf_provider,
-                  type(e).__name__, e)
+                  source, settings.hf_provider, type(e).__name__, e)
         if final_prompt:
             log.debug("prompt that failed: %s", final_prompt)
+        if isinstance(e, ImageError):
+            raise
         raise ImageError(
-            f"Image generation failed using '{settings.image_model}' via "
+            f"Image generation failed using '{source}' via "
             f"provider '{settings.hf_provider}': {type(e).__name__}: {e}"
         ) from e
 
@@ -385,7 +477,7 @@ def generate_image(image_prompt: str, hashtag: str, post_text: str = "") -> dict
         # clause is visible rather than mysterious.
         "removed_from_brief": stripped,
         # Operator-only — logged by the caller, not sent to the browser.
-        "model": settings.image_model,
+        "model": _SPACE_ID if use_space else settings.image_model,
         "provider": settings.hf_provider,
         "latency_ms": latency,
         "warning": warning,
